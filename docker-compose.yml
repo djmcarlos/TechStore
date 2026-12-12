@@ -1,0 +1,54 @@
+# Protótipo TechStore em Laravel 13 / PHP 8.5: três serviços, PostgreSQL isolado por serviço e RabbitMQ.
+#   docker compose up -d --build                 → modo híbrido (API + eventos)
+#   MODE=sync docker compose up -d --build       → modo síncrono (REST + reconciliação)
+x-service: &service
+  build: .
+  init: true
+  restart: unless-stopped
+  depends_on:
+    postgres: { condition: service_healthy }
+    rabbitmq: { condition: service_healthy }
+  environment: &env
+    DB_HOST: postgres
+    DB_USERNAME: postgres
+    DB_PASSWORD: techstore
+    AMQP_URL: amqp://guest:guest@rabbitmq:5672
+    ARMAZEM_URL: http://armazem:3002
+    FATURACAO_URL: http://faturacao:3003
+    INTERNAL_API_TOKEN: ${INTERNAL_API_TOKEN:-techstore-internal-dev-only}
+    MODE: ${MODE:-hybrid}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment: { POSTGRES_PASSWORD: techstore }
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    ports: ['5432:5432']
+    healthcheck: { test: ['CMD-SHELL', 'pg_isready -U postgres'], interval: 3s, timeout: 3s, retries: 20 }
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    ports: ['5672:5672', '15672:15672']   # 15672 = consola de gestão (guest/guest)
+    volumes: [rabbitdata:/var/lib/rabbitmq]
+    healthcheck: { test: ['CMD', 'rabbitmq-diagnostics', '-q', 'ping'], interval: 5s, timeout: 10s, retries: 20 }
+
+  encomendas:
+    <<: *service
+    environment: { <<: *env, SERVICE: encomendas }
+    ports: ['3001:3001']
+
+  armazem:
+    <<: *service
+    environment: { <<: *env, SERVICE: armazem }
+    ports: ['3002:3002']
+
+  faturacao:
+    <<: *service
+    environment: { <<: *env, SERVICE: faturacao }
+    ports: ['3003:3003']
+
+volumes:
+  pgdata:
+  rabbitdata:

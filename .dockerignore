@@ -1,0 +1,7 @@
+vendor
+node_modules
+public/build
+.env
+storage/logs/*
+storage/framework/broker.up
+bootstrap/cache/*.php
