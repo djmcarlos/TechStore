@@ -23,7 +23,9 @@ O painel web é uma aplicação React servida pelo Inertia.js. Os assets são co
 
 - Transactional Outbox com relay, mensagens persistentes e publisher confirms.
 - Validação de envelopes e contratos das mensagens, identificadores de correlação e deduplicação por `messageId`.
-- Repetição de mensagens com falha, dead-letter para mensagens inválidas ou com tentativas esgotadas e recuperação de publicações pendentes.
+- `POST /orders` aceita o cabeçalho `Idempotency-Key`: repetir o pedido com a mesma chave devolve a encomenda original; a mesma chave com outro conteúdo devolve `422`. Sem cabeçalho, cada pedido cria uma encomenda.
+- Repetição de mensagens com falha e recuperação de publicações pendentes. Mensagens inválidas vão para a dead-letter. Com tentativas esgotadas, a reserva é rejeitada ou a faturação declarada falhada (com compensação); as restantes mensagens continuam a ser reentregues.
+- A política de emissão (3 tentativas, 100 ms) é igual nos modos híbrido e síncrono (`config/techstore.php`).
 - Reserva e faturação idempotentes; compensação liberta a reserva após falha definitiva de faturação.
 - Verificação de saúde dos serviços e do broker através de `/health`.
 

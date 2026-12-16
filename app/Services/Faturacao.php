@@ -41,18 +41,31 @@ final class Faturacao
         return [
             'queue' => 'faturacao.q',
             'bindings' => ['StockReserved'],
+            'onExhausted' => [
+                // erro técnico persistente: confirma se há fatura antes de declarar a falha definitiva
+                'StockReserved' => function (array $msg): void {
+                    $orderId = $msg['data']['orderId'];
+                    $ex = DB::selectOne('SELECT invoice_id, total FROM invoices WHERE order_id = ?', [$orderId]);
+                    if ($ex) {
+                        Outbox::enqueue('InvoiceIssued', $msg['correlationId'], ['orderId' => $orderId, 'invoiceId' => $ex->invoice_id, 'total' => (float) $ex->total]);
+                    } else {
+                        Outbox::enqueue('InvoiceFailed', $msg['correlationId'], ['orderId' => $orderId, 'reason' => 'erro técnico na faturação']);
+                    }
+                },
+            ],
             'handler' => function (array $msg): void {
                 $orderId = $msg['data']['orderId'];
                 $total = (float) $msg['data']['total'];
+                $attempts = config('techstore.invoice_attempts');
                 $r = null;
-                for ($attempt = 1; $attempt <= 3 && ! $r; $attempt++) {
+                for ($attempt = 1; $attempt <= $attempts && ! $r; $attempt++) {
                     $r = self::issue($orderId, $total);
-                    if (! $r) {
-                        usleep(100_000);
+                    if (! $r && $attempt < $attempts) {
+                        usleep(config('techstore.invoice_retry_ms') * 1000);
                     }
                 }
                 if (! $r) {
-                    Outbox::enqueue('InvoiceFailed', $msg['correlationId'], ['orderId' => $orderId, 'reason' => 'falha na emissão após 3 tentativas']);
+                    Outbox::enqueue('InvoiceFailed', $msg['correlationId'], ['orderId' => $orderId, 'reason' => "falha na emissão após $attempts tentativas"]);
 
                     return;
                 }

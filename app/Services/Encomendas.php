@@ -15,7 +15,6 @@ use Illuminate\Support\Facades\DB;
 final class Encomendas
 {
     public const TERMINAL = ['confirmada', 'rejeitada', 'cancelada'];
-    private const MAX_INVOICE_FAILURES = 3;
 
     public static function price(string $sku): ?float
     {
@@ -49,19 +48,35 @@ final class Encomendas
         });
     }
 
-    public static function create(string $customer, array $items): string
+    /**
+     * Regista a encomenda. Com chave de idempotência, um pedido repetido não cria nada de novo.
+     * Devolve null se a chave já tiver sido usada (mesmo por um pedido simultâneo).
+     */
+    public static function create(string $customer, array $items, ?string $key = null): ?string
     {
         $id = Util::uuid();
         $total = Util::money(array_reduce($items, fn ($s, $i) => $s + self::price($i['sku']) * $i['quantity'], 0.0));
-        DB::transaction(function () use ($id, $customer, $items, $total) {
-            DB::insert("INSERT INTO orders(id, customer, items, total, status) VALUES (?, ?, ?::jsonb, ?, 'pendente')", [$id, $customer, json_encode($items), $total]);
+
+        return DB::transaction(function () use ($id, $customer, $items, $total, $key) {
+            $n = DB::affectingStatement(
+                "INSERT INTO orders(id, customer, items, total, status, idempotency_key) VALUES (?, ?, ?::jsonb, ?, 'pendente', ?)
+                 ON CONFLICT (idempotency_key) DO NOTHING",
+                [$id, $customer, json_encode($items), $total, $key]);
+            if ($n === 0) {
+                return null;
+            }
             DB::insert("INSERT INTO order_history(order_id, status) VALUES (?, 'pendente')", [$id]);
             if (config('techstore.mode') === 'hybrid') {
                 Outbox::enqueue('OrderCreated', $id, ['orderId' => $id, 'customer' => $customer, 'items' => $items, 'total' => $total]);
             }
-        });
 
-        return $id;
+            return $id;
+        });
+    }
+
+    public static function findByKey(string $key): ?object
+    {
+        return DB::selectOne('SELECT * FROM orders WHERE idempotency_key = ?', [$key]);
     }
 
     public static function formatOrder(object $order): array
@@ -136,23 +151,31 @@ final class Encomendas
             $o = self::find($id);
         }
         if ($o->status === 'reservada') {
-            $r = Rest::call('POST', "$faturacao/invoices", ['orderId' => $id, 'total' => (float) $o->total], 3,
-                ['Authorization' => 'Bearer '.config('techstore.internal_token')]);
+            // mesma política de tentativas do modo híbrido (ver Faturacao::consumer)
+            $attempts = config('techstore.invoice_attempts');
+            for ($attempt = 1; $attempt <= $attempts; $attempt++) {
+                $r = Rest::call('POST', "$faturacao/invoices", ['orderId' => $id, 'total' => (float) $o->total], 3,
+                    ['Authorization' => 'Bearer '.config('techstore.internal_token')]);
+                if ($r['kind'] !== 'failed') {
+                    break;
+                }
+                DB::update('UPDATE orders SET attempts = attempts + 1 WHERE id = ?', [$id]);
+                if ($attempt < $attempts) {
+                    usleep(config('techstore.invoice_retry_ms') * 1000);
+                }
+            }
             if ($r['kind'] === 'ok') {
                 self::transition($id, ['reservada'], 'confirmada', null, $r['body']['invoiceId'] ?? null);
             } elseif ($r['kind'] === 'failed') {
-                DB::update('UPDATE orders SET attempts = attempts + 1 WHERE id = ?', [$id]);
-                $o = self::find($id);
-                if ($o->attempts >= self::MAX_INVOICE_FAILURES) {
-                    // antes de libertar stock confirma-se que não existe fatura (resultado incerto exige reconciliação)
-                    $chk = Rest::call('GET', "$faturacao/invoices/$id", null, 1);
-                    if ($chk['kind'] === 'ok') {
-                        self::transition($id, ['reservada'], 'confirmada', null, $chk['body']['invoiceId'] ?? null);
-                    } elseif ($chk['kind'] === 'rejected') {
-                        self::transition($id, ['reservada'], 'em_compensacao', 'falha na emissão');
-                    }
+                // antes de libertar stock confirma-se que não existe fatura (resultado incerto exige reconciliação)
+                $chk = Rest::call('GET', "$faturacao/invoices/$id", null, 1);
+                if ($chk['kind'] === 'ok') {
+                    self::transition($id, ['reservada'], 'confirmada', null, $chk['body']['invoiceId'] ?? null);
+                } elseif ($chk['kind'] === 'rejected') {
+                    self::transition($id, ['reservada'], 'em_compensacao', "falha na emissão após $attempts tentativas");
                 }
             }
+            $o = self::find($id);
         }
         if ($o->status === 'em_compensacao') {
             $r = Rest::call('DELETE', "$armazem/reservations/$id");
@@ -162,12 +185,16 @@ final class Encomendas
         }
     }
 
-    /** Uma passagem do reconciliador (modo síncrono): retoma encomendas paradas há > 1 s. */
+    /**
+     * Uma passagem do reconciliador (modo síncrono): retoma encomendas paradas há > 1 s.
+     * Começa pelas que esperam há mais tempo por uma tentativa, para as antigas não bloquearem as recentes.
+     */
     public static function reconcileOnce(): void
     {
         $rows = DB::select("SELECT id FROM orders WHERE status IN ('pendente','reservada','em_compensacao')
-                            AND updated_at < clock_timestamp() - interval '1 second' ORDER BY created_at LIMIT 20");
+                            AND updated_at < clock_timestamp() - interval '1 second' ORDER BY COALESCE(reconciled_at, created_at) LIMIT 20");
         foreach ($rows as $r) {
+            DB::update('UPDATE orders SET reconciled_at = clock_timestamp() WHERE id = ?', [$r->id]);
             self::advanceSync($r->id);
         }
     }

@@ -16,7 +16,8 @@ use Throwable;
 
 /**
  * Consumidor do serviço (modo híbrido). Idempotente (tabela processed_messages, na mesma transação do tratamento);
- * mensagens inválidas/não-JSON vão para a dead-letter; falhas de tratamento são repetidas até 5 vezes.
+ * mensagens inválidas/não-JSON vão para a dead-letter. Após 5 falhas de tratamento aplica-se o desfecho
+ * `onExhausted` do serviço (e a mensagem vai para a dead-letter); sem desfecho, continua a ser reentregue.
  * Usa php-amqplib diretamente (e não os jobs de fila do Laravel) para manter os contratos das mensagens limpos.
  */
 class Consume extends Command
@@ -96,13 +97,40 @@ class Consume extends Command
             } catch (Throwable) {
                 // a próxima tentativa volta a ligar
             }
-            if ($n >= self::MAX_ATTEMPTS) {
+            if ($n >= self::MAX_ATTEMPTS && $this->giveUp($def, $msg)) {
                 unset($this->attempts[$msg['messageId']]);
-                $m->nack(false);
+                $m->nack(false); // fica na dead-letter como registo
             } else {
-                usleep(300_000 * $n);
+                // sem desfecho alternativo (ou base de dados em baixo): a mensagem não se perde, é reentregue
+                usleep(300_000 * min($n, self::MAX_ATTEMPTS));
                 $m->nack(true);
             }
+        }
+    }
+
+    /**
+     * Tentativas esgotadas: aplica o desfecho de falha definido pelo serviço para este tipo de mensagem,
+     * para que a encomenda não fique presa. Devolve false se não houver desfecho ou não for possível gravá-lo.
+     */
+    private function giveUp(array $def, array $msg): bool
+    {
+        $fallback = $def['onExhausted'][$msg['type']] ?? null;
+        if (! $fallback) {
+            return false;
+        }
+        try {
+            DB::transaction(function () use ($def, $msg, $fallback) {
+                $n = DB::affectingStatement('INSERT INTO processed_messages(consumer, message_id) VALUES (?, ?) ON CONFLICT DO NOTHING', [$def['queue'], $msg['messageId']]);
+                if ($n > 0) {
+                    $fallback($msg);
+                }
+            });
+
+            return true;
+        } catch (Throwable $e) {
+            Util::warn("[{$def['queue']}] não foi possível registar a falha definitiva", $e->getMessage());
+
+            return false;
         }
     }
 }

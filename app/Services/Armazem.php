@@ -56,6 +56,14 @@ final class Armazem
         return [
             'queue' => 'armazem.q',
             'bindings' => ['OrderCreated', 'ReleaseStock'],
+            'onExhausted' => [
+                // erro técnico persistente na reserva: rejeita a encomenda (ReleaseStock é sempre reentregue)
+                'OrderCreated' => function (array $msg): void {
+                    $d = $msg['data'];
+                    DB::insert("INSERT INTO reservations(order_id, items, status) VALUES (?, ?::jsonb, 'rejeitada')", [$d['orderId'], json_encode($d['items'])]);
+                    Outbox::enqueue('StockRejected', $msg['correlationId'], ['orderId' => $d['orderId'], 'reason' => 'erro técnico no armazém']);
+                },
+            ],
             'handler' => function (array $msg): void {
                 $d = $msg['data'];
                 if ($msg['type'] === 'OrderCreated') {

@@ -20,7 +20,20 @@ Route::post('/orders', function (Request $req) use ($mode) {
     }
     $items = OrderItems::normalize($items);
     $customer = (isset($b['customer']) && is_string($b['customer']) && $b['customer'] !== '') ? $b['customer'] : 'cliente-demo';
-    $id = Encomendas::create($customer, $items);
+    $key = $req->header('Idempotency-Key');
+    if ($key !== null && ($key === '' || strlen($key) > 255)) {
+        return response()->json(['error' => 'Idempotency-Key deve ter entre 1 e 255 caracteres'], 400);
+    }
+    $id = Encomendas::create($customer, $items, $key);
+    if ($id === null) {
+        // pedido repetido: devolve a encomenda original, sem novos efeitos
+        $o = Encomendas::findByKey($key);
+        if ($o->customer !== $customer || json_decode($o->items, true) != $items) {
+            return response()->json(['error' => 'Idempotency-Key já usada com um pedido diferente'], 422);
+        }
+
+        return response()->json(Encomendas::formatOrder($o), $mode === 'sync' ? 200 : 202);
+    }
     if ($mode === 'sync') {
         Encomendas::advanceSync($id);
 
